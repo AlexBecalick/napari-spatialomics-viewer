@@ -2004,6 +2004,37 @@ def aligned_raster_transformation(element):
     return transformations.get(MERXEN_ALIGNMENT_COORDINATE_SYSTEM)
 
 
+def is_alignment_frame_only(element) -> bool:
+    """Return True for an element that exists only in MerXen's paired Xenium frame.
+
+    MerXen keeps a MERSCOPE store's native elements in ``global`` and writes their
+    aligned copies (``*_aligned_nonrigid`` images, labels, shapes and points) to
+    :data:`MERXEN_ALIGNMENT_COORDINATE_SYSTEM` only. The copies belong to the paired
+    view, which selects them through the alignment manifest; the standalone view
+    shows the native elements alone.
+    """
+    transformations = _element_transformations(element)
+    return "global" not in transformations and MERXEN_ALIGNMENT_COORDINATE_SYSTEM in transformations
+
+
+def standalone_element_keys(elements: Mapping[str, Any]) -> list[str]:
+    """Keys a standalone view lists: no viewer caches and no alignment-frame copies."""
+    keys: list[str] = []
+    for key in elements.keys():
+        key = str(key)
+        if is_derived_cache_key(key):
+            continue
+        try:
+            element = elements[key]
+        except Exception:
+            # Unreadable element: keep it listed so the failure surfaces where it is used.
+            keys.append(key)
+            continue
+        if not is_alignment_frame_only(element):
+            keys.append(key)
+    return keys
+
+
 def napari_affine_from_transformation(transformation) -> np.ndarray:
     """napari (row, col) -> (y, x) affine of a SpatialData raster transformation."""
     m = np.asarray(

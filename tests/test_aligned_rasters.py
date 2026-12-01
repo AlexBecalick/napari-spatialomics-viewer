@@ -1,4 +1,4 @@
-"""Placement of MerXen's aligned rasters in the standalone MERSCOPE view.
+"""MerXen's aligned rasters in the standalone MERSCOPE view.
 
 MerXen resamples a MERSCOPE section onto its paired Xenium pixel grid and stores
 the results beside the native data as ``*_aligned_nonrigid`` images and labels.
@@ -6,6 +6,10 @@ They carry a single transformation, to the ``merxen_xenium`` frame, with the
 Xenium pixel size (0.2125 um/px), and no ``global`` entry. The dataset's
 MERSCOPE pixel->micron transform (about 0.108 um/px) does not apply to them:
 placed with it, an aligned raster is drawn at about half size.
+
+The standalone view lists and loads only the native elements; the aligned copies
+belong to the paired view. Labels and caches of aligned rasters still keep their
+own frame wherever they are read.
 """
 
 from __future__ import annotations
@@ -32,8 +36,10 @@ from napari_compare_xenium_merscope.utils import (
     derived_label_pyramid_cache_key,
     ensure_cyx,
     get_scale0_dataarray,
+    is_alignment_frame_only,
     napari_affine_from_transformation,
     raster_display_transformation,
+    standalone_element_keys,
 )
 
 XENIUM_UM_PER_PX = 0.2125
@@ -202,7 +208,7 @@ def _base_shape(data) -> tuple[int, ...]:
     return tuple(int(axis) for axis in np.shape(base))
 
 
-def test_aligned_image_is_placed_on_the_xenium_grid(tmp_path):
+def test_standalone_loads_only_the_native_image(tmp_path):
     store = _write_store(tmp_path)
     ctrl = _controller()
     cfg = V.DatasetConfig(name="MERSCOPE", zarr_path=store)
@@ -217,20 +223,68 @@ def test_aligned_image_is_placed_on_the_xenium_grid(tmp_path):
         build_cache=False,
     )
 
-    assert stats["layers"] == 4
-    by_shape: dict[tuple[int, ...], list[np.ndarray]] = {}
-    for added in ctrl.viewer.added_images:
-        by_shape.setdefault(_base_shape(added["data"]), []).append(np.asarray(added["affine"]))
-    aligned = by_shape[(8, 8)]
-    native = by_shape[(16, 16)]
-    assert len(aligned) == len(native) == 2
-    for affine in aligned:
-        np.testing.assert_allclose(affine, ALIGNED_NAPARI_AFFINE, rtol=0, atol=1e-12)
+    # Two channels of the native image; the aligned copy belongs to the paired view.
+    assert stats["layers"] == 2
+    assert {added["name"] for added in ctrl.viewer.added_images} == {
+        V.make_layer_name("MERSCOPE", "image", NATIVE_IMAGE, channel) for channel in ("DAPI", "PolyT")
+    }
     expected_native = _session_affine(ctrl, session.images_sdata.images[NATIVE_IMAGE])
-    for affine in native:
-        np.testing.assert_allclose(affine, expected_native, rtol=0, atol=1e-12)
+    for added in ctrl.viewer.added_images:
+        assert _base_shape(added["data"]) == (16, 16)
+        np.testing.assert_allclose(np.asarray(added["affine"]), expected_native, rtol=0, atol=1e-12)
+        assert added["metadata"]["spatialdata_image_source"]["coordinate_frame"] == "native"
     # The native image keeps the ~0.108 um/px MERSCOPE pixel size.
-    assert abs(native[0][0, 0] - 1.0 / 9.259332656860352) < 1e-9
+    assert abs(expected_native[0, 0] - 1.0 / 9.259332656860352) < 1e-9
+
+
+def test_standalone_skips_an_aligned_image_even_when_its_channel_is_requested(tmp_path):
+    store = _write_store(tmp_path)
+    ctrl = _controller()
+    cfg = V.DatasetConfig(name="MERSCOPE", zarr_path=store)
+    session = ctrl._prepare_dataset_session("MERSCOPE", cfg, Event())
+
+    stats = ctrl._add_image_layers(
+        "MERSCOPE",
+        session.images_sdata,
+        session.x_transform,
+        session.y_transform,
+        only_channels={(ALIGNED_IMAGE, "DAPI")},
+        build_cache=False,
+    )
+
+    assert stats["layers"] == 0
+    assert ctrl.viewer.added_images == []
+
+
+def test_standalone_session_lists_only_native_images_and_masks(tmp_path):
+    store = _write_store(tmp_path)
+    cfg = V.DatasetConfig(name="MERSCOPE", zarr_path=store)
+
+    shapes_session = _controller()._prepare_dataset_session("MERSCOPE", cfg, Event())
+    labels_session = _controller(segmentation_source="labels")._prepare_dataset_session(
+        "MERSCOPE", cfg, Event()
+    )
+
+    assert shapes_session.image_keys == [NATIVE_IMAGE]
+    assert shapes_session.image_channels == [(NATIVE_IMAGE, "DAPI"), (NATIVE_IMAGE, "PolyT")]
+    assert shapes_session.segmentation_keys == ["MOSAIK_proseg", "merscope_cell_boundaries"]
+    assert labels_session.segmentation_keys == [NATIVE_LABELS]
+
+
+def test_an_element_in_both_frames_is_not_an_alignment_copy():
+    native = _polygon_shapes({"global": Identity()})
+    aligned = _polygon_shapes({MERXEN_ALIGNMENT_COORDINATE_SYSTEM: Identity()})
+    both = _polygon_shapes(
+        {"global": Identity(), MERXEN_ALIGNMENT_COORDINATE_SYSTEM: Identity()}
+    )
+
+    assert not is_alignment_frame_only(native)
+    assert is_alignment_frame_only(aligned)
+    assert not is_alignment_frame_only(both)
+    assert standalone_element_keys(
+        {"native": native, "copy_aligned_nonrigid": aligned, "both": both,
+         "_napari_compare_imgpyr__native__ds4": native}
+    ) == ["native", "both"]
 
 
 def test_aligned_labels_are_placed_by_their_own_transform_and_kept(tmp_path):

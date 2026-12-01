@@ -14,6 +14,10 @@ are that section.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A standalone MERSCOPE dataset shows only its own images, masks and transcripts.** A MerXen MERSCOPE store also holds copies aligned to the paired Xenium section (`*_aligned_nonrigid`). The standalone view loaded those aligned images next to the native ones and listed the aligned masks. It now lists and loads only the elements in the dataset's own coordinates. The aligned copies appear only in the paired view, together with the Xenium data.
+
 ## [0.6.0] - 2026-11-23
 
 ### Highlights

@@ -319,6 +319,7 @@ from .utils import (
     ranked_gene_counts,
     affine_matrix_from_px_to_um,
     aligned_raster_transformation,
+    standalone_element_keys,
     build_binned_label_color_dict,
     build_cortical_depth_annotation_geojson,
     build_object_annotation_geojson,
@@ -8110,11 +8111,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
         if images_sdata is None:
             return entries
         try:
-            image_keys = [
-                str(key)
-                for key in images_sdata.images.keys()
-                if not is_derived_cache_key(str(key))
-            ]
+            image_keys = standalone_element_keys(images_sdata.images)
         except Exception:
             return entries
         for image_key in sorted(image_keys):
@@ -8147,9 +8144,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
             # listed once, under the alias.
             hidden = hidden_vendor_label_keys(vendor_label_alias_markers(cfg.zarr_path))
             segmentation_keys = sorted(
-                str(key)
-                for key in sdata.labels.keys()
-                if not is_derived_cache_key(str(key)) and str(key) not in hidden
+                key for key in standalone_element_keys(sdata.labels) if key not in hidden
             )
             if not segmentation_keys:
                 raise RuntimeError(
@@ -8157,12 +8152,10 @@ class ComparisonViewerController(AteraTranscriptMixin):
                     "`--segmentation-source shapes`."
                 )
         else:
-            segmentation_keys = sorted(str(key) for key in sdata.shapes.keys())
-        image_keys = sorted(
-            str(key)
-            for key in getattr(images_sdata, "images", {}).keys()
-            if not is_derived_cache_key(str(key))
-        )
+            # The paired view shows MerXen's aligned copies (``*_aligned_nonrigid``);
+            # a standalone dataset lists only its native-frame elements.
+            segmentation_keys = sorted(standalone_element_keys(sdata.shapes))
+        image_keys = sorted(standalone_element_keys(getattr(images_sdata, "images", {})))
         image_channels = self._enumerate_image_channels_for(images_sdata)
 
         cellpose_channels: list[str] = []
@@ -9734,7 +9727,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
         if da is None or sdata is None:
             return
         try:
-            image_keys = [str(k) for k in sdata.images.keys() if not is_derived_cache_key(str(k))]
+            image_keys = standalone_element_keys(sdata.images)
         except Exception:
             return
         if only_keys is not None:
@@ -9790,7 +9783,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
         failed_keys = 0
 
         try:
-            image_keys = [str(k) for k in sdata.images.keys() if not is_derived_cache_key(str(k))]
+            image_keys = standalone_element_keys(sdata.images)
         except Exception as exc:
             log.warning("[%s] Could not enumerate images; skipping image loading (%s)", ds, exc)
             return {"layers": 0, "failed_keys": 0, "skipped": True}
@@ -9825,19 +9818,14 @@ class ComparisonViewerController(AteraTranscriptMixin):
                     if "y" in base_image_cyx.coords
                     else None
                 )
-                aligned_transform = aligned_raster_transformation(sdata.images[image_key])
-                if aligned_transform is not None:
-                    # A MerXen aligned image sits on the Xenium pixel grid in the
-                    # alignment frame; the dataset's MERSCOPE pixel transform
-                    # would draw it at about half size.
-                    affine = napari_affine_from_transformation(aligned_transform)
-                else:
-                    affine = build_napari_affine_from_px_to_um(
-                        x_transform=x_transform,
-                        y_transform=y_transform,
-                        x_coords=x_coords,
-                        y_coords=y_coords,
-                    )
+                # Standalone images are native-frame only (standalone_element_keys),
+                # so the dataset's pixel->micron transform places every one.
+                affine = build_napari_affine_from_px_to_um(
+                    x_transform=x_transform,
+                    y_transform=y_transform,
+                    x_coords=x_coords,
+                    y_coords=y_coords,
+                )
 
                 for chan_idx, chan_name in enumerate(labels):
                     if only_channels is not None and (image_key, str(chan_name)) not in only_channels:
@@ -9884,7 +9872,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
                         platform=str(ds).upper(),
                         image_key=image_key,
                         channel=str(chan_name),
-                        coordinate_frame="aligned" if aligned_transform is not None else "native",
+                        coordinate_frame="native",
                     )
                     add_kwargs["metadata"] = {"spatialdata_image_source": source}
                     if multiscale:
