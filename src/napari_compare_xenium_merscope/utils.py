@@ -96,6 +96,19 @@ CORTICAL_DEPTH_ROLE_SPECS: dict[str, CorticalDepthRoleSpec] = {
 }
 CORTICAL_DEPTH_ROLE_ORDER = ("pia", "wm", "side", "exclusion", "ribbon")
 CORTICAL_DEPTH_PIECE_ID_PROPERTY = "tissue_piece_id"
+# Largest gap between the ends of a closed tissue edge, relative to its length;
+# the same value as in MerXen (merxen.cortical_depth.tissue).
+EDGE_CLOSING_SHARE = 0.05
+# Pieces that share less of the smaller one do not count as overlapping.
+PIECE_OVERLAP_SHARE = 0.001
+# Written by MerXen's register_ccf stage (Allen CCFv3 registration).
+ATLAS_STORE_FOLDER = "ccf_registration"
+ATLAS_REGION_ROLE = "atlas_region"
+ATLAS_FLAGGED_ROLE = "flagged_tissue"
+ATLAS_CONTEXT_ROLES = ("atlas_brain", "atlas_fiber_tracts", ATLAS_FLAGGED_ROLE)
+ATLAS_FLAGGED_AREAS_NAME = "ccf_flagged_areas.geojson"
+ATLAS_REGION_LEVELS = ("structure", "division", "category", "substructure")
+ATLAS_CORTICAL_LINES_NAME = "ccf_cortical_annotation.geojson"
 CORTICAL_DEPTH_PIECE_MODE_PROPERTY = "piece_mode"
 CORTICAL_DEPTH_DEFAULT_PIECE_ID = "piece_1"
 CORTICAL_DEPTH_DEPTH_MODE = "depth"
@@ -120,6 +133,13 @@ class CorticalDepthAnnotationExport:
     @property
     def ok(self) -> bool:
         return len(self.errors) == 0
+
+    @property
+    def has_atlas_outlines(self) -> bool:
+        """Whether the payload carries the outlines of an atlas registration."""
+        return any(
+            feature["properties"].get("role") in ATLAS_CONTEXT_ROLES for feature in self.geojson.get("features", [])
+        )
 
 
 @dataclass(frozen=True)
@@ -748,12 +768,17 @@ def build_cortical_depth_annotation_geojson(
     *,
     layer_names: Mapping[str, str] | None = None,
     dataset: str | None = None,
+    context_features: Sequence[Mapping[str, Any]] = (),
 ) -> CorticalDepthAnnotationExport:
     """Build a validated MerXen cortical-depth GeoJSON FeatureCollection.
 
     Napari shape coordinates are stored in display order ``(y, x)``. GeoJSON and
     MerXen expect ``[x, y]``. This function only swaps those two axes; it does
     not scale, normalize, rotate, or otherwise transform coordinate values.
+
+    ``context_features`` are GeoJSON features written through unchanged: the
+    brain and fibre-tract outlines of MerXen's atlas registration, which label
+    the cells outside the cortex and are not editable here.
     """
     layer_names = {} if layer_names is None else dict(layer_names)
     errors: list[str] = []
@@ -781,17 +806,34 @@ def build_cortical_depth_annotation_geojson(
             )
 
     side_lines = tuple(line for line, _piece_id in line_inputs.get("side", ()))
-    if not side_lines:
-        errors.append("Missing tissue-edge boundary line.")
-    elif len(side_lines) > 1:
+    if len(side_lines) > 1:
         errors.append("Draw exactly one tissue-edge boundary line; multiple edge lines are not supported.")
     edge_line = side_lines[0] if len(side_lines) == 1 else None
+    has_atlas_brain = any((feature.get("properties") or {}).get("role") == "atlas_brain" for feature in context_features)
+    if edge_line is not None and has_atlas_brain and not _is_nearly_closed(edge_line):
+        warnings_out.append(
+            "The tissue-edge line is open, so MerXen's section alignment and transcript spatial-gene analysis ignore "
+            "it and use the atlas outline of the brain. Close the line around the tissue to replace the outline."
+        )
 
     pial_by_piece = _group_lines_by_piece(line_inputs.get("pia", ()))
     wm_by_piece = _group_lines_by_piece(line_inputs.get("wm", ()))
     exclusions_by_piece = _group_polygons_by_piece(polygon_inputs.get("exclusion", ()))
     ribbons_by_piece = _group_polygons_by_piece(polygon_inputs.get("ribbon", ()))
     piece_ids = sorted(set(pial_by_piece) | set(wm_by_piece) | set(exclusions_by_piece) | set(ribbons_by_piece))
+    # The edge closes a piece between pia and white matter. Pieces that bring
+    # their own ribbon, as the automatic atlas lines do, are closed already.
+    if not side_lines:
+        if piece_ids and all(ribbons_by_piece.get(piece_id) for piece_id in piece_ids):
+            # Other MerXen stages read the same file and need the whole tissue:
+            # the atlas outline of the brain, or else a tissue edge.
+            if not has_atlas_brain:
+                warnings_out.append(
+                    "No tissue-edge line. Cortical depth does not need it, but MerXen's section alignment and "
+                    "transcript spatial-gene analysis do: draw one `side` line before using this file for them."
+                )
+        else:
+            errors.append("Missing tissue-edge boundary line.")
     if not piece_ids:
         errors.append("Missing pial boundary line.")
 
@@ -905,6 +947,7 @@ def build_cortical_depth_annotation_geojson(
                 )
             )
 
+    features.extend(dict(feature) for feature in context_features)
     geojson = {
         "type": "FeatureCollection",
         "features": features,
@@ -1069,6 +1112,169 @@ def write_object_annotation_geojson(
         joined = "\n".join(export.errors)
         raise ValueError(f"Object annotations are invalid:\n{joined}")
     Path(path).write_text(json.dumps(_jsonable(export.geojson), indent=2) + "\n")
+
+
+def read_cortical_depth_annotation_geojson(
+    path: str | Path,
+) -> tuple[dict[str, list[CorticalDepthShapeInput]], list[dict[str, Any]]]:
+    """Read cortical-depth lines and polygons for the drawing layers.
+
+    Args:
+        path: Combined GeoJSON from this viewer or from MerXen's ``register_ccf``
+            stage.
+
+    Returns:
+        ``(y, x)`` shapes per drawing role, and the atlas outlines that are not
+        drawable but must be kept when the annotations are exported again.
+
+    Raises:
+        ValueError: If the file has no cortical-depth annotation.
+    """
+    data = json.loads(Path(path).read_text())
+    roles = {spec.geojson_role: key for key, spec in CORTICAL_DEPTH_ROLE_SPECS.items()}
+    shapes: dict[str, list[CorticalDepthShapeInput]] = {key: [] for key in CORTICAL_DEPTH_ROLE_ORDER}
+    context: list[dict[str, Any]] = []
+    for feature in data.get("features", []) if isinstance(data, dict) else []:
+        properties = feature.get("properties") or {}
+        geojson_role = str(properties.get("role") or "")
+        if geojson_role in ATLAS_CONTEXT_ROLES:
+            context.append(feature)
+            continue
+        role = roles.get(geojson_role)
+        if role is None or feature.get("geometry") is None:
+            continue
+        geometry = shape(feature["geometry"])
+        piece_id = _clean_piece_id(properties.get(CORTICAL_DEPTH_PIECE_ID_PROPERTY))
+        for part in getattr(geometry, "geoms", [geometry]):
+            is_polygon = isinstance(part, Polygon)
+            coords = part.exterior.coords[:-1] if is_polygon else part.coords
+            xy = np.asarray(coords, dtype=float)[:, :2]
+            shapes[role].append(CorticalDepthShapeInput(data=xy[:, [1, 0]], tissue_piece_id=piece_id))
+    if not any(shapes.values()):
+        raise ValueError(f"No cortical-depth annotations in {path}.")
+    return shapes, context
+
+
+@dataclass(frozen=True)
+class AtlasRegions:
+    """Region outlines of one atlas level in display order.
+
+    Attributes:
+        rings: One ``(n, 2)`` array of ``(y, x)`` per outline.
+        acronyms: Region acronym per outline.
+        names: Region name per outline.
+        colors: Allen region colour per outline.
+        areas: Area enclosed by each outline.
+    """
+
+    rings: list[np.ndarray]
+    acronyms: list[str]
+    names: list[str]
+    colors: list[str]
+    areas: list[float]
+
+
+def lighten_colors(colors: Sequence[str], minimum: float = 0.75) -> np.ndarray:
+    """Return RGBA colours raised to a brightness that shows on a dark image.
+
+    Args:
+        colors: Hex colours.
+        minimum: Smallest value of each colour's strongest channel.
+    """
+    rgb = np.array([[int(color.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4)] for color in colors]) / 255.0
+    strongest = np.maximum(rgb.max(axis=1, keepdims=True), 1e-6)
+    rgb = np.where(strongest < minimum, rgb * minimum / strongest, rgb)
+    return np.column_stack([rgb, np.ones(len(rgb))])
+
+
+def read_atlas_region_geojson(path: str | Path) -> AtlasRegions:
+    """Read the region borders that MerXen's ``register_ccf`` stage wrote.
+
+    Holes are left out: another region's own outline draws them.
+
+    Args:
+        path: ``ccf_regions_<level>.geojson``.
+
+    Returns:
+        The outlines, largest first so that small regions stay on top.
+
+    Raises:
+        ValueError: If the file holds no atlas region.
+    """
+    data = json.loads(Path(path).read_text())
+    rows = []
+    for feature in data.get("features", []) if isinstance(data, dict) else []:
+        properties = feature.get("properties") or {}
+        if properties.get("role") != ATLAS_REGION_ROLE or feature.get("geometry") is None:
+            continue
+        geometry = shape(feature["geometry"])
+        for part in getattr(geometry, "geoms", [geometry]):
+            xy = np.asarray(part.exterior.coords[:-1], dtype=float)
+            rows.append(
+                (
+                    float(part.area),
+                    xy[:, [1, 0]],
+                    str(properties.get("acronym") or ""),
+                    str(properties.get("name") or ""),
+                    str(properties.get("color") or "#ffffff"),
+                )
+            )
+    if not rows:
+        raise ValueError(f"No atlas regions in {path}.")
+    rows.sort(key=lambda row: -row[0])
+    return AtlasRegions(
+        rings=[row[1] for row in rows],
+        acronyms=[row[2] for row in rows],
+        names=[row[3] for row in rows],
+        colors=[row[4] for row in rows],
+        areas=[row[0] for row in rows],
+    )
+
+
+def read_flagged_area_geojson(path: str | Path) -> tuple[list[np.ndarray], list[str]]:
+    """Read the tissue that MerXen's ``register_ccf`` stage left out.
+
+    Args:
+        path: ``ccf_flagged_areas.geojson``.
+
+    Returns:
+        One ``(n, 2)`` array of ``(y, x)`` per area and the reason of each, such
+        as ``fold`` or ``debris``. Both are empty if nothing was flagged.
+    """
+    data = json.loads(Path(path).read_text())
+    rings: list[np.ndarray] = []
+    reasons: list[str] = []
+    for feature in data.get("features", []) if isinstance(data, dict) else []:
+        properties = feature.get("properties") or {}
+        if properties.get("role") != ATLAS_FLAGGED_ROLE or feature.get("geometry") is None:
+            continue
+        geometry = shape(feature["geometry"])
+        for part in getattr(geometry, "geoms", [geometry]):
+            # One ring that runs into each hole and back, so that a part taken
+            # back with a "keep" polygon is not painted.
+            outer = np.asarray(part.exterior.coords, dtype=float)[:, :2]
+            detours = [np.vstack([np.asarray(hole.coords, dtype=float)[:, :2], outer[:1]]) for hole in part.interiors]
+            rings.append(np.vstack([outer, *detours])[:-1, [1, 0]])
+            reasons.append(str(properties.get("reason") or "flagged"))
+    return rings, reasons
+
+
+def find_atlas_file(zarr_path: str | Path, name: str) -> Path | None:
+    """Find an output of MerXen's ``register_ccf`` stage for a store.
+
+    The stage keeps a copy inside the store, so that a downloaded store is
+    complete; the published results folder is the fallback.
+
+    Args:
+        zarr_path: SpatialData store.
+        name: File name.
+    """
+    store = Path(zarr_path)
+    published = store.parent.parent / "register_ccf" / "register_ccf_out"
+    for folder in (store / ATLAS_STORE_FOLDER, published):
+        if (folder / name).is_file():
+            return folder / name
+    return None
 
 
 def read_object_annotation_geojson(
@@ -1476,6 +1682,7 @@ def _validate_piece_relationships(
 
     explicit_ribbon = _union_piece_polygons(ribbons)
     if explicit_ribbon is not None:
+        _warn_for_exclusions_outside_piece(piece_id, exclusions, (explicit_ribbon, pial), warnings_out=warnings_out)
         return explicit_ribbon
 
     if edge_line is None:
@@ -1513,7 +1720,27 @@ def _validate_piece_relationships(
             f"{piece_id}: multiple candidate ribbon polygons were found; draw an explicit cortical-ribbon "
             "polygon if MerXen chooses the wrong tissue region."
         )
+    _warn_for_exclusions_outside_piece(piece_id, exclusions, (*candidates, pial), warnings_out=warnings_out)
     return min(candidates, key=lambda geom: float(geom.area)) if candidates else None
+
+
+def _warn_for_exclusions_outside_piece(
+    piece_id: str,
+    exclusions: Sequence[Polygon],
+    piece_geometries: Sequence[Polygon | MultiPolygon | LineString],
+    *,
+    warnings_out: list[str],
+) -> None:
+    """Warn about exclusions that miss their piece, usually because of a wrong piece ID.
+
+    MerXen subtracts an exclusion only from the piece it belongs to.
+    """
+    for idx, polygon in enumerate(exclusions, start=1):
+        if not any(polygon.intersects(geometry) for geometry in piece_geometries):
+            warnings_out.append(
+                f"{piece_id}: exclusion polygon {idx} does not touch the cortex of {piece_id}, so it does not "
+                "change its depth; check the tissue piece of this polygon."
+            )
 
 
 def _candidate_piece_polygons(
@@ -1749,6 +1976,12 @@ def _union_piece_polygons(polygons: tuple[Polygon, ...]) -> Polygon | MultiPolyg
     return None
 
 
+def _is_nearly_closed(line: LineString) -> bool:
+    """Whether MerXen takes a tissue edge as closed around the tissue."""
+    gap = Point(line.coords[0]).distance(Point(line.coords[-1]))
+    return bool(gap <= EDGE_CLOSING_SHARE * line.length)
+
+
 def _warn_for_overlapping_piece_polygons(
     polygons: Mapping[str, Polygon | MultiPolygon],
     *,
@@ -1761,7 +1994,8 @@ def _warn_for_overlapping_piece_polygons(
                 overlap = left.intersection(right)
             except Exception:
                 continue
-            if not overlap.is_empty and float(overlap.area) > 0:
+            # The two atlas ribbons may share a sliver at the midline.
+            if float(overlap.area) > PIECE_OVERLAP_SHARE * min(float(left.area), float(right.area)):
                 warnings_out.append(
                     f"{left_id} and {right_id} candidate ribbon polygons overlap; check tissue_piece_id grouping."
                 )

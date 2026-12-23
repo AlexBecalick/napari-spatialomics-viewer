@@ -14,6 +14,19 @@ are that section.
 
 ## [Unreleased]
 
+### Added
+
+- **Allen CCF region borders.** **Show Region Borders** in the **Draw tissue annotations** tab draws the atlas regions that MerXen's `register_ccf` stage found, over the image, masks and transcripts. Choose structure, division, category or substructure; hide or show the layer in the layer list. Single Xenium and MERSCOPE datasets only ([guide](docs/cortical_depth_annotation_guide.md#start-from-the-automatic-lines)).
+- **Tissue left out by the atlas registration.** **Show Region Borders** also draws, in red and with the reason, the folds, debris, damage and loose tissue that `register_ccf` gave no region or cortical depth. The areas stay in a combined cortical-depth export.
+- **Load pia and white-matter lines.** **Load Pia/WM Lines** opens the automatic lines of `register_ccf`, or an earlier export, in the drawing layers, to correct and export them again. **Current Tissue Piece** then lists the loaded pieces. The atlas outlines that come with the lines are exported too, until all loaded shapes are deleted.
+- **Warning for an exclusion outside its piece.** Validation warns when an exclusion polygon does not touch the cortex of its own tissue piece.
+
+### Changed
+
+- **The tissue edge is optional when every piece has a ribbon.** Validation no longer asks for a `side` line then, because the ribbon already closes the piece. It warns instead, unless the file carries the atlas outline of the brain, because MerXen's section alignment and transcript spatial-gene analysis need one of the two.
+- **Choosing a tissue piece no longer relabels selected shapes.** **Current Tissue Piece** sets the piece of new shapes only; **Apply Piece To Selection** changes existing ones. New shapes now always get the piece shown in the box, also after you selected or relabelled another shape.
+- **Tiny overlaps of tissue pieces no longer cause a warning.** Pieces count as overlapping from 0.1% of the smaller one.
+
 ### Fixed
 
 - **A standalone MERSCOPE dataset shows only its own images, masks and transcripts.** A MerXen MERSCOPE store also holds copies aligned to the paired Xenium section (`*_aligned_nonrigid`). The standalone view loaded those aligned images next to the native ones and listed the aligned masks. It now lists and loads only the elements in the dataset's own coordinates. The aligned copies appear only in the paired view, together with the Xenium data.

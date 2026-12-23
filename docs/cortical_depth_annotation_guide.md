@@ -18,7 +18,7 @@ MerXen uses these annotation roles:
 
 | Layer | Required | Geometry | Meaning |
 |-------|----------|----------|---------|
-| `side` | yes | one LineString | The global tissue edge. Draw exactly one edge line for the whole section. |
+| `side` | yes, unless every piece has a `ribbon` | one LineString | The global tissue edge. Draw exactly one edge line for the whole section. |
 | `pia` | yes, per tissue piece | open LineString | Pial/surface boundary. This is cortical depth 0 for depth pieces. |
 | `wm` | optional, per tissue piece | open LineString | Gray/white matter boundary. This is cortical depth 1 for depth pieces. |
 | `exclusion` | optional, per tissue piece | Polygon | Tears, folds, vessels, debris, or artifacts to subtract from the ribbon. |
@@ -32,6 +32,50 @@ Pieces with both pia and WM are exported with `piece_mode: depth` and MerXen
 computes Laplace and equivolumetric depth. Pieces with pia but no WM are
 exported with `piece_mode: mask_qc_only`; MerXen keeps them as mask/QC regions
 but does not compute depth values for cells inside them.
+
+## Start From The Automatic Lines
+
+For mouse sections, MerXen's `register_ccf` stage matches the section to the
+Allen atlas and draws the pia, white matter and ribbon itself. To check or
+correct them:
+
+1. Open the dataset and the **Draw tissue annotations** tab.
+2. Choose a level under **Allen CCF Regions** and click **Show Region Borders**.
+   The borders are one layer; hide it with the eye in the layer list. A second
+   layer shows in red the tissue the stage left out, with the reason: `fold`,
+   `debris`, `altered tissue`, `extra tissue` or `manual`. Its cells have no
+   region and no cortical depth from these lines, also when you export them
+   again with **Export Combined GeoJSON**; the separate files do not hold these
+   areas. To take an area back, add a `keep` polygon to the section's hints file,
+   run `register_ccf` again, and load and export the new lines.
+3. Click **Load Pia/WM Lines**. The lines, one piece per hemisphere, open in the
+   drawing layers. They are not loaded over shapes you already drew.
+   **Current Tissue Piece** then lists `hemisphere_1` and `hemisphere_2`.
+4. Choose the hemisphere you work on in **Current Tissue Piece** before you draw
+   a new shape, such as an exclusion over a tear. MerXen subtracts an exclusion
+   only from its own piece.
+5. Move, add or delete vertices. When you change a line, change the `ribbon`
+   polygon of that piece to match. Do not use **Snap Boundaries To Edge** on
+   these lines: their medial ends lie about 1 mm inside the brain, and snapping
+   drags them to its surface.
+6. A `side` line is not needed. MerXen's section alignment and transcript
+   spatial-gene analysis read this file too, and take the brain outline of the
+   atlas as the tissue. If that outline is wrong for them, draw one closed
+   `side` line around the tissue: it replaces the outline there. Use the polygon
+   tool, or end a path close to where it began. Validation warns when the line
+   counts as open.
+7. Validate, export with **Export Combined GeoJSON**, and give the file to
+   MerXen as
+   `<platform>_cortical_depth_annotation_geojson`. It then replaces the
+   automatic lines.
+
+Both buttons look in the store first, then in the results folder it belongs to,
+and ask for a file when they find none. **Load Pia/WM Lines** also lets you
+choose another file, such as an earlier export. The brain and fibre-tract outlines of
+the automatic file are not drawn, but are kept in the export, and the
+validation and export messages say so. To discard a wrong match, delete all
+loaded shapes (or their layers) before you draw your own: the outlines go with
+them. Reloading the dataset discards them too.
 
 ## Step 1: Open The Dataset
 
@@ -200,7 +244,7 @@ Click **Validate Annotations** before exporting.
 
 Validation blocks export when:
 
-1. no tissue-edge line is present,
+1. no tissue-edge line is present and a piece has no `ribbon`,
 2. more than one tissue-edge line is present,
 3. no pial boundary is present,
 4. a piece has WM but no pia,
@@ -218,7 +262,12 @@ Validation warns when:
 2. pia/WM endpoints are far from the tissue edge,
 3. exclusion polygons touch or overlap pia/WM,
 4. candidate piece polygons overlap,
-5. multiple possible depth-piece polygons are found.
+5. multiple possible depth-piece polygons are found,
+6. every piece has a `ribbon`, but there is neither a tissue-edge line nor an
+   atlas outline of the brain, or there is an atlas outline and the tissue-edge
+   line is open, so that it is ignored,
+7. an exclusion polygon does not touch the cortex of its own piece, usually
+   because it has the wrong `tissue_piece_id`.
 
 Warnings do not always block export, but they should be inspected. If a warning
 reflects incorrect geometry, fix the drawing before saving.
