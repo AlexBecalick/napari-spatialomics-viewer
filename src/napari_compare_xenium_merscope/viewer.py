@@ -285,6 +285,7 @@ from .utils import (
     GeneVisual,
     GENE_MARKER_SYMBOLS,
     CellTranscriptIndex,
+    CorticalDepthAnnotationExport,
     CorticalDepthShapeInput,
     DERIVED_CACHE_ATTR,
     LABEL_CACHE_ATTR,
@@ -321,6 +322,9 @@ from .utils import (
     aligned_raster_transformation,
     standalone_element_keys,
     build_binned_label_color_dict,
+    ATLAS_CORTICAL_LINES_NAME,
+    ATLAS_FLAGGED_AREAS_NAME,
+    ATLAS_REGION_LEVELS,
     build_cortical_depth_annotation_geojson,
     build_object_annotation_geojson,
     build_gene_point_groups,
@@ -335,7 +339,9 @@ from .utils import (
     derived_label_pyramid_cache_key,
     derived_outline_cache_key,
     ensure_cyx,
+    find_atlas_file,
     first_existing_col,
+    lighten_colors,
     get_scale0_dataarray,
     gene_marker_symbol_label,
     image_scale_dataarrays,
@@ -349,6 +355,9 @@ from .utils import (
     napari_affine_from_transformation,
     pixel_window_global_bounds,
     query_geometries_for_bounds,
+    read_atlas_region_geojson,
+    read_flagged_area_geojson,
+    read_cortical_depth_annotation_geojson,
     read_object_annotation_geojson,
     rasterize_geometries_chunk,
     raster_display_transformation,
@@ -819,7 +828,20 @@ CORTICAL_DEPTH_FILL_COLORS = {
     "ribbon": [0.0, 0.8, 0.5, 0.12],
 }
 CORTICAL_DEPTH_PIECE_ROLES = ("pia", "wm", "exclusion", "ribbon")
+ATLAS_REGIONS_LAYER_TYPE = "atlas_regions"
+ATLAS_FLAGGED_LAYER_TYPE = "atlas_flagged_tissue"
+ATLAS_FLAGGED_COLOR = "#ff3030"
+ATLAS_FLAGGED_FILL_COLOR = "#ff303033"
+#: Outlines smaller than this (um2) get no acronym, so labels stay readable.
+ATLAS_LABEL_MIN_AREA_UM2 = 60_000.0
+#: Line width (um) that stays visible when a whole section is on screen.
+ATLAS_EDGE_WIDTH_UM = 12.0
 DISTANCE_OBJECT_LAYER_TYPE = "distance_object"
+ATLAS_REGIONS_TOOLTIP = (
+    "Borders from MerXen's register_ccf stage, and in red the folds, damage and loose tissue it left out. "
+    "Hide or show them in the layer list."
+)
+ATLAS_LINES_TOOLTIP = "Load the automatic lines of MerXen's register_ccf stage, or a saved GeoJSON, for editing."
 DISTANCE_OBJECT_EDGE_COLOR = "#ff4fd8"
 DISTANCE_OBJECT_FILL_COLOR = "#ff4fd833"
 
@@ -1603,8 +1625,16 @@ class ViewerControlPanel(QWidget):
         standalone_platform_callback=None,
         cell_group_widget=None,
         hitl_crop_widget=None,
+        load_annotations_callback=None,
+        find_atlas_file_callback=None,
+        show_atlas_regions_callback=None,
+        annotation_pieces_callback=None,
     ):
         super().__init__()
+        self._annotation_pieces_callback = annotation_pieces_callback
+        self._load_annotations_callback = load_annotations_callback
+        self._find_atlas_file_callback = find_atlas_file_callback
+        self._show_atlas_regions_callback = show_atlas_regions_callback
         # Returns the effective platform of the last standalone load (the controller
         # re-labels a store on authoritative detection); recents record that one.
         self._standalone_platform_callback = standalone_platform_callback
@@ -1782,6 +1812,14 @@ class ViewerControlPanel(QWidget):
         self._export_annotations_button.clicked.connect(self._on_export_annotations)
         self._object_name_input = QLineEdit()
         self._object_name_input.setPlaceholderText("e.g. Amyloid plaques")
+        self._load_annotations_button = QPushButton("Load Pia/WM Lines")
+        self._load_annotations_button.setToolTip(ATLAS_LINES_TOOLTIP)
+        self._load_annotations_button.clicked.connect(self._on_load_annotations)
+        self._atlas_level_combo = QComboBox()
+        self._atlas_level_combo.addItems(list(ATLAS_REGION_LEVELS))
+        self._show_atlas_regions_button = QPushButton("Show Region Borders")
+        self._show_atlas_regions_button.setToolTip(ATLAS_REGIONS_TOOLTIP)
+        self._show_atlas_regions_button.clicked.connect(self._on_show_atlas_regions)
         self._create_object_annotations_button = QPushButton("Create Named Object Layer")
         self._create_object_annotations_button.clicked.connect(
             self._on_create_object_annotations
@@ -2006,8 +2044,15 @@ class ViewerControlPanel(QWidget):
         layout = QVBoxLayout()
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
+        layout.addWidget(QLabel("Allen CCF Regions"))
+        atlas_row = QHBoxLayout()
+        atlas_row.addWidget(self._atlas_level_combo)
+        atlas_row.addWidget(self._show_atlas_regions_button)
+        layout.addLayout(atlas_row)
+        layout.addSpacing(12)
         layout.addWidget(QLabel("Cortical Depth Annotations"))
         layout.addWidget(self._create_annotations_button)
+        layout.addWidget(self._load_annotations_button)
         layout.addWidget(QLabel("Current Tissue Piece"))
         layout.addWidget(self._piece_combo)
         piece_row = QHBoxLayout()
@@ -2241,6 +2286,9 @@ class ViewerControlPanel(QWidget):
     def _cortical_depth_tools(self) -> tuple:
         return (
             self._create_annotations_button,
+            self._load_annotations_button,
+            self._atlas_level_combo,
+            self._show_atlas_regions_button,
             self._new_piece_button,
             self._apply_piece_button,
             self._snap_side_edges_button,
@@ -2487,6 +2535,9 @@ class ViewerControlPanel(QWidget):
         self._registration_active = active
         single_dataset_tools = (
             self._create_annotations_button,
+            self._load_annotations_button,
+            self._atlas_level_combo,
+            self._show_atlas_regions_button,
             self._new_piece_button,
             self._apply_piece_button,
             self._snap_side_edges_button,
@@ -2813,6 +2864,74 @@ class ViewerControlPanel(QWidget):
             return
         self._show_annotation_validation_result("Validate Annotations", result)
 
+    def _atlas_or_chosen_file(self, name: str, title: str, *, offer_other: bool = False) -> Path | None:
+        """Return the registration's own file, or ask for one.
+
+        With ``offer_other`` the user can choose another file, such as an
+        earlier export, although the registration has its own.
+        """
+        found = None
+        if self._find_atlas_file_callback is not None:
+            found = self._find_atlas_file_callback(self.current_dataset, name)
+        if found is not None:
+            buttons = QMessageBox.StandardButton
+            answer = buttons.Yes
+            if offer_other:
+                answer = QMessageBox.question(
+                    self,
+                    title,
+                    "Load the automatic lines of register_ccf?\n\nChoose No to open another file, "
+                    "such as lines you corrected and exported before.",
+                    buttons.Yes | buttons.No | buttons.Cancel,
+                    buttons.Yes,
+                )
+            if answer == buttons.Yes:
+                return Path(found)
+            if answer != buttons.No:
+                return None
+        path, _selected_filter = QFileDialog.getOpenFileName(
+            self, title, "", "GeoJSON (*.geojson *.json);;All files (*)"
+        )
+        return Path(path) if path else None
+
+    def _on_load_annotations(self):
+        if self._load_annotations_callback is None:
+            return
+        try:
+            path = self._atlas_or_chosen_file(ATLAS_CORTICAL_LINES_NAME, "Load Pia/WM Lines", offer_other=True)
+            if path is not None:
+                self._load_annotations_callback(self.current_dataset, path)
+                self._show_loaded_pieces()
+        except Exception as exc:
+            self.set_status(f"Loading cortical-depth lines failed: {exc}")
+            QMessageBox.warning(self, "Load Pia/WM Lines", str(exc))
+
+    def _show_loaded_pieces(self):
+        """List the pieces of the drawing layers and select the current one."""
+        if self._annotation_pieces_callback is None:
+            return
+        piece_ids, current = self._annotation_pieces_callback(self.current_dataset)
+        # Filling the box must not send its old piece back to the drawing layers.
+        self._piece_combo.blockSignals(True)
+        try:
+            listed = {str(self._piece_combo.itemText(idx)) for idx in range(self._piece_combo.count())}
+            self._piece_combo.addItems([piece_id for piece_id in piece_ids if piece_id not in listed])
+            self._piece_combo.setCurrentText(current)
+        finally:
+            self._piece_combo.blockSignals(False)
+
+    def _on_show_atlas_regions(self):
+        if self._show_atlas_regions_callback is None:
+            return
+        level = str(self._atlas_level_combo.currentText())
+        try:
+            path = self._atlas_or_chosen_file(f"ccf_regions_{level}.geojson", "Show Region Borders")
+            if path is not None:
+                self._show_atlas_regions_callback(self.current_dataset, path, level)
+        except Exception as exc:
+            self.set_status(f"Showing atlas regions failed: {exc}")
+            QMessageBox.warning(self, "Show Region Borders", str(exc))
+
     def _on_export_annotations(self):
         default_name = f"{self.current_dataset.lower()}_cortical_depth_annotations.geojson"
         path, _selected_filter = QFileDialog.getSaveFileName(
@@ -2875,6 +2994,8 @@ class ViewerControlPanel(QWidget):
         text = "Annotations are valid."
         if export_path is not None:
             text = f"Exported:\n{export_path}"
+        if getattr(result, "has_atlas_outlines", False):
+            text += "\n\nThe brain and fibre-tract outlines of the loaded atlas match are included."
         if warnings_:
             text += "\n\nWarnings:\n" + "\n".join(f"- {message}" for message in warnings_)
             QMessageBox.information(self, title, text)
@@ -6509,6 +6630,7 @@ class ComparisonViewerController(AteraTranscriptMixin):
         self._paired_dataset_loaded_callback = None
         self._cellpose_value_options_callback = None
         self._current_cortical_depth_piece_id = CORTICAL_DEPTH_DEFAULT_PIECE_ID
+        self._atlas_context_features: dict[str, tuple[Path, list[dict]]] = {}
         self._active_sdata = None
         self._active_images_sdata = None
         self._paired_session: PairedDatasetSession | None = None
@@ -7583,6 +7705,9 @@ class ComparisonViewerController(AteraTranscriptMixin):
                 visible=True,
                 **feature_kwargs,
             )
+            layer.events.data.connect(self._forget_atlas_context_without_shapes)
+            if role in CORTICAL_DEPTH_PIECE_ROLES:
+                layer.events.mode.connect(self._use_current_piece_for_new_shapes)
         metadata = getattr(layer, "metadata", None)
         if metadata is None:
             metadata = {}
@@ -7607,7 +7732,13 @@ class ComparisonViewerController(AteraTranscriptMixin):
     def _annotation_layer_shape_inputs(self, layer, role: str) -> list[CorticalDepthShapeInput]:
         shapes = self._annotation_layer_shapes(layer)
         if role not in CORTICAL_DEPTH_PIECE_ROLES:
-            return [CorticalDepthShapeInput(data=shape) for shape in shapes]
+            # napari leaves out the closing vertex of a shape drawn as a polygon.
+            kinds = list(getattr(layer, "shape_type", []))
+            kinds += ["path"] * (len(shapes) - len(kinds))
+            return [
+                CorticalDepthShapeInput(data=shape if kind in ("path", "line") else np.vstack([shape, shape[:1]]))
+                for shape, kind in zip(shapes, kinds, strict=True)
+            ]
         piece_ids = self._layer_piece_ids(layer, len(shapes))
         return [
             CorticalDepthShapeInput(data=shape, tissue_piece_id=piece_ids[idx])
@@ -7630,6 +7761,11 @@ class ComparisonViewerController(AteraTranscriptMixin):
             pass
         return [fallback] * n_shapes
 
+    def _use_current_piece_for_new_shapes(self, event):
+        # Selecting a shape makes napari give its piece to the next new shape.
+        if str(event.mode).startswith("add"):
+            self._set_layer_current_piece(event.source, self._current_cortical_depth_piece_id)
+
     def _set_layer_current_piece(self, layer, piece_id: str):
         if layer is None:
             return
@@ -7644,7 +7780,9 @@ class ComparisonViewerController(AteraTranscriptMixin):
         except Exception:
             pass
         try:
-            layer.current_properties = {CORTICAL_DEPTH_PIECE_ID_PROPERTY: [piece_id]}
+            # Without the block, napari also relabels the selected shapes.
+            with layer.block_update_properties():
+                layer.current_properties = {CORTICAL_DEPTH_PIECE_ID_PROPERTY: [piece_id]}
         except Exception:
             pass
 
@@ -7685,6 +7823,129 @@ class ComparisonViewerController(AteraTranscriptMixin):
                 pass
         self._set_status(f"{ds} cortical-depth drawing layers ready ({created} created).")
 
+    def find_atlas_file(self, dataset_name: str, name: str) -> Path | None:
+        """Return an output of MerXen's atlas registration for a dataset."""
+        config = self.datasets.get(str(dataset_name).upper())
+        return None if config is None else find_atlas_file(config.zarr_path, name)
+
+    def load_cortical_depth_annotations(self, dataset_name: str, path: Path) -> int:
+        """Load pia, white-matter and ribbon shapes into the drawing layers.
+
+        Refuses to replace shapes that are already drawn.
+        """
+        reason = self._unsupported_tool_reason(dataset_name, "cortical_depth")
+        if reason is not None:
+            raise RuntimeError(reason)
+        if not self._ensure_dataset_is_active(dataset_name):
+            raise RuntimeError(f"Could not activate dataset {dataset_name}.")
+        ds = self.active_dataset
+        shapes, context = read_cortical_depth_annotation_geojson(path)
+        drawn, _names = self._collect_cortical_depth_annotations(ds)
+        if any(drawn.values()):
+            raise RuntimeError(
+                "The drawing layers already hold shapes. Export or delete them before loading others."
+            )
+        loaded = 0
+        first_piece = None
+        for role in CORTICAL_DEPTH_ROLE_ORDER:
+            layer = self._ensure_cortical_depth_annotation_layer(ds, role)
+            items = shapes[role]
+            if not items:
+                continue
+            kind = "path" if CORTICAL_DEPTH_ROLE_SPECS[role].geometry_kind == "line" else "polygon"
+            layer.add([item.data for item in items], shape_type=kind, edge_width=ATLAS_EDGE_WIDTH_UM)
+            if role in CORTICAL_DEPTH_PIECE_ROLES:
+                pieces = [item.tissue_piece_id or CORTICAL_DEPTH_DEFAULT_PIECE_ID for item in items]
+                layer.features = pd.DataFrame({CORTICAL_DEPTH_PIECE_ID_PROPERTY: pieces})
+                first_piece = first_piece or pieces[0]
+            loaded += len(items)
+        if first_piece is not None:
+            self.set_cortical_depth_current_piece(ds, first_piece)
+        self._atlas_context_features[ds] = (self.datasets[ds].zarr_path, context)
+        # A layer can also be deleted whole; connecting twice has no effect.
+        self.viewer.layers.events.removed.connect(self._forget_atlas_context_without_shapes)
+        self._set_status(f"{ds} loaded {loaded} cortical-depth shapes from {path}. Edit them and export.")
+        return loaded
+
+    def cortical_depth_pieces(self, dataset_name: str) -> tuple[list[str], str]:
+        """Return the piece IDs of the drawn shapes and the current piece ID."""
+        ds = str(dataset_name).upper()
+        piece_ids: set[str] = set()
+        for role in CORTICAL_DEPTH_PIECE_ROLES:
+            layer = self._find_cortical_depth_annotation_layer(ds, role)
+            piece_ids.update(self._layer_piece_ids(layer, len(self._annotation_layer_shapes(layer))))
+        return sorted(piece_ids), self._current_cortical_depth_piece_id
+
+    def _forget_atlas_context_without_shapes(self, _event=None) -> None:
+        """Drop the atlas outlines once all shapes they were loaded with are gone.
+
+        They are not drawn, so the user could not see that the outlines of a
+        discarded match are still exported with newly drawn lines.
+        """
+        for ds in list(self._atlas_context_features):
+            shapes_by_role, _names = self._collect_cortical_depth_annotations(ds)
+            if not any(shapes_by_role.values()):
+                del self._atlas_context_features[ds]
+
+    def _atlas_context(self, ds: str) -> list[dict]:
+        """Return the atlas outlines loaded with the lines of the current store."""
+        store, features = self._atlas_context_features.get(ds, (None, []))
+        config = self.datasets.get(ds)
+        return features if config is not None and config.zarr_path == store else []
+
+    def show_atlas_regions(self, dataset_name: str, path: Path, level: str) -> int:
+        """Draw the borders of the atlas regions as one layer that can be hidden."""
+        reason = self._unsupported_tool_reason(dataset_name, "cortical_depth")
+        if reason is not None:
+            raise RuntimeError(reason)
+        if not self._ensure_dataset_is_active(dataset_name):
+            raise RuntimeError(f"Could not activate dataset {dataset_name}.")
+        ds = self.active_dataset
+        regions = read_atlas_region_geojson(path)
+        name = make_layer_name(ds, ATLAS_REGIONS_LAYER_TYPE, "borders")
+        self._remove_layer_by_name(name)
+        labels = [
+            acronym if area >= ATLAS_LABEL_MIN_AREA_UM2 and not acronym.endswith("unassigned") else ""
+            for acronym, area in zip(regions.acronyms, regions.areas)
+        ]
+        layer = self.viewer.add_shapes(
+            data=regions.rings,
+            shape_type="polygon",
+            name=name,
+            edge_color=lighten_colors(regions.colors),
+            face_color="transparent",
+            edge_width=ATLAS_EDGE_WIDTH_UM,
+            features=pd.DataFrame({"region": regions.names, "acronym": regions.acronyms, "label": labels}),
+            text={"string": "{label}", "size": 9, "color": "white"},
+            metadata={"atlas_dataset": ds, "atlas_level": str(level), "atlas_source": str(path)},
+        )
+        layer.editable = False
+        flagged = self._show_flagged_areas(ds, Path(path).with_name(ATLAS_FLAGGED_AREAS_NAME))
+        note = f" {flagged} area(s) in red were left out." if flagged else ""
+        self._set_status(f"{ds} shows {len(regions.rings)} {level} borders of the Allen CCF.{note}")
+        return len(regions.rings)
+
+    def _show_flagged_areas(self, ds: str, path: Path) -> int:
+        """Draw the tissue the atlas registration left out, with its reason."""
+        name = make_layer_name(ds, ATLAS_FLAGGED_LAYER_TYPE, "areas")
+        self._remove_layer_by_name(name)
+        rings, reasons = read_flagged_area_geojson(path) if path.is_file() else ([], [])
+        if not rings:
+            return 0
+        layer = self.viewer.add_shapes(
+            data=rings,
+            shape_type="polygon",
+            name=name,
+            edge_color=ATLAS_FLAGGED_COLOR,
+            face_color=ATLAS_FLAGGED_FILL_COLOR,
+            edge_width=ATLAS_EDGE_WIDTH_UM,
+            features=pd.DataFrame({"reason": reasons, "label": [reason.replace("_", " ") for reason in reasons]}),
+            text={"string": "{label}", "size": 9, "color": ATLAS_FLAGGED_COLOR},
+            metadata={"atlas_dataset": ds, "atlas_source": str(path)},
+        )
+        layer.editable = False
+        return len(rings)
+
     def set_cortical_depth_current_piece(self, dataset_name: str, piece_id: str):
         self._current_cortical_depth_piece_id = str(piece_id).strip() or CORTICAL_DEPTH_DEFAULT_PIECE_ID
         ds = str(dataset_name).upper()
@@ -7718,6 +7979,8 @@ class ComparisonViewerController(AteraTranscriptMixin):
                     features.iloc[idx, features.columns.get_loc(CORTICAL_DEPTH_PIECE_ID_PROPERTY)] = piece_id
                     changed += 1
             layer.features = features
+            # New features reset the piece of the next new shape.
+            self._set_layer_current_piece(layer, piece_id)
         self._current_cortical_depth_piece_id = piece_id
         self._set_status(f"{ds} applied {piece_id} to {changed} selected annotation shape(s).")
         return changed
@@ -7733,17 +7996,25 @@ class ComparisonViewerController(AteraTranscriptMixin):
             layers_by_role,
             layer_names=layer_names,
             dataset=ds,
+            context_features=self._atlas_context(ds) if any(layers_by_role.values()) else (),
         )
         feature_count = len(result.geojson.get("features", []))
+        atlas_note = self._atlas_outlines_note(result)
         if result.ok:
             self._set_status(
-                f"{ds} cortical-depth annotations valid: features={feature_count}, warnings={len(result.warnings)}."
+                f"{ds} cortical-depth annotations valid: features={feature_count}, "
+                f"warnings={len(result.warnings)}{atlas_note}."
             )
         else:
             self._set_status(
-                f"{ds} cortical-depth annotations invalid: errors={len(result.errors)}, warnings={len(result.warnings)}."
+                f"{ds} cortical-depth annotations invalid: errors={len(result.errors)}, "
+                f"warnings={len(result.warnings)}{atlas_note}."
             )
         return result
+
+    @staticmethod
+    def _atlas_outlines_note(result: CorticalDepthAnnotationExport) -> str:
+        return ", atlas outlines included" if result.has_atlas_outlines else ""
 
     def export_cortical_depth_annotations(self, dataset_name: str, path: Path, *, allow_invalid: bool = False):
         result = self.validate_cortical_depth_annotations(dataset_name)
@@ -7759,12 +8030,13 @@ class ComparisonViewerController(AteraTranscriptMixin):
         if allow_invalid and not result.ok:
             self._set_status(
                 f"{str(dataset_name).upper()} exported validation-failed cortical-depth annotations to {path} "
-                f"(errors={len(result.errors)}, warnings={len(result.warnings)})."
+                f"(errors={len(result.errors)}, warnings={len(result.warnings)}{self._atlas_outlines_note(result)})."
             )
         else:
             self._set_status(
                 f"{str(dataset_name).upper()} exported cortical-depth annotations to {path} "
-                f"(features={len(result.geojson.get('features', []))}, warnings={len(result.warnings)})."
+                f"(features={len(result.geojson.get('features', []))}, "
+                f"warnings={len(result.warnings)}{self._atlas_outlines_note(result)})."
             )
         return result
 
@@ -7778,9 +8050,11 @@ class ComparisonViewerController(AteraTranscriptMixin):
             result,
             stem=f"{ds.lower()}_cortical_depth",
         )
+        atlas_note = ", atlas outlines and flagged tissue left out: export the combined file to keep them"
+        atlas_note = atlas_note if result.has_atlas_outlines else ""
         self._set_status(
             f"{ds} exported {len(written)} separate cortical-depth GeoJSON file(s) to {Path(output_dir)} "
-            f"(warnings={len(result.warnings)})."
+            f"(warnings={len(result.warnings)}{atlas_note})."
         )
         return result
 
@@ -19879,6 +20153,10 @@ def main():
         load_cellpose_values_callback=controller.load_cellpose_value_overlay,
         remove_cellpose_values_callback=controller.remove_cellpose_value_overlay,
         create_annotation_layers_callback=controller.create_cortical_depth_annotation_layers,
+        load_annotations_callback=controller.load_cortical_depth_annotations,
+        find_atlas_file_callback=controller.find_atlas_file,
+        show_atlas_regions_callback=controller.show_atlas_regions,
+        annotation_pieces_callback=controller.cortical_depth_pieces,
         set_annotation_piece_callback=controller.set_cortical_depth_current_piece,
         apply_annotation_piece_callback=controller.apply_cortical_depth_piece_to_selection,
         snap_annotation_side_edges_callback=controller.snap_cortical_depth_side_edges,

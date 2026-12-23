@@ -1037,7 +1037,14 @@ piece. New pia, WM, exclusion, and ribbon shapes inherit the selected piece ID.
 Use **New Piece** for another independent tissue piece and **Apply Piece To
 Selection** to relabel selected existing shapes.
 
-Draw the required inputs first:
+For a mouse section that MerXen's `register_ccf` stage matched to the Allen
+atlas, **Show Region Borders** draws the atlas regions, and in red the folds and
+damage the stage left out, and **Load Pia/WM Lines** opens the automatic lines
+for correction
+([guide](docs/cortical_depth_annotation_guide.md#start-from-the-automatic-lines)).
+
+Otherwise draw the required inputs first (the tissue edge is optional when every
+piece has a cortical ribbon):
 
 1. **Tissue edge**: on `side`, draw exactly one tissue-edge path. It may be an
    open U-shaped path with sharp corners or a closed box-like path around the
@@ -1067,7 +1074,8 @@ Validation blocks export when required lines are missing, lines are closed or
 empty, polygon coordinates are invalid, or coordinates contain non-finite
 values. It also blocks multiple edge lines and WM-only pieces, and warns about
 pial/WM crossings, endpoints far from the tissue edge, overlapping piece
-polygons, and exclusions touching pia/WM.
+polygons, exclusions touching pia/WM or lying outside their own piece, and a
+missing tissue edge that other MerXen stages would need.
 
 Use the exported combined GeoJSON in MerXen samplesheets with:
 
